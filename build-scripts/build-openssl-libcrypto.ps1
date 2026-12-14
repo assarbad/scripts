@@ -47,6 +47,11 @@
     This assumes that a previous run left include/openssl{32,64} in place and is used to debug the
     patching of the OpenSSL configuration header.
 
+.PARAMETER OpenSslVersion
+    OpenSSL version to build. Accepts a full version ("3.5.9") or a series prefix ("3.5").
+    A series prefix resolves to the newest available patch in that series. Defaults to the
+    version in $openssl35x when omitted. Tab-completion is available.
+
 .EXAMPLE
     .\build-openssl-libcrypto.ps1 -Dbg
 
@@ -67,7 +72,17 @@ param(
     [switch]$NoJobs = $false,
     [switch]$DebugMakefilePatch = $false,
     [switch]$DebugConfigurationPatch = $false,
-    [ValidateSet("x86", "x64", "all" , "both", "native")] [string]$ArchToBuild = "native"
+    [ValidateSet("x86", "x64", "all" , "both", "native")] [string]$ArchToBuild = "native",
+    # Full versions and short "x.y" series prefixes are both accepted.
+    # Keep the full-version list below in sync with the per-series hashtables.
+    [ArgumentCompleter({
+        param($cmd, $param, $word)
+        $full  = @("3.0.20", "3.5.9", "3.6.5", "4.0.3", "4.1.0")
+        $short = $full | ForEach-Object { ($_ -split '\.')[0..1] -join '.' }
+        (@($short) + @($full)) | Where-Object { $_ -like "$word*" } |
+            ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
+    })]
+    [string]$OpenSslVersion = ""
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -92,27 +107,27 @@ $openssl30x = @{ # LTS, Sep 2026
         "urltpl" = "https://github.com/openssl/openssl/releases/download/openssl-{0}/openssl-{0}.tar.gz"
     }
 }
-$openssl34x = @{
-    "3.4.8" = @{ # non-LTS
-        "sha256" = "9de9ce2f29e584044ae07ab93fc601637be01fdc91d109c5a655ec7419e6022b";
-        "urltpl" = "https://github.com/openssl/openssl/releases/download/openssl-{0}/openssl-{0}.tar.gz"
-    }
-}
 $openssl35x = @{ # LTS, April 2030
-    "3.5.9" = @{
-        "sha256" = "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a";
+    "3.5.10" = @{
+        "sha256" = "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03";
         "urltpl" = "https://github.com/openssl/openssl/releases/download/openssl-{0}/openssl-{0}.tar.gz"
     }
 }
-$openssl36x = @{ # non-LTS
+$openssl36x = @{ # non-LTS, Nov 2026
     "3.6.5" = @{
         "sha256" = "a2157c2830efdec3788939b00c9b0638306d3f0bbb76dc4832ee503bb397df98";
         "urltpl" = "https://github.com/openssl/openssl/releases/download/openssl-{0}/openssl-{0}.tar.gz"
     }
 }
-$openssl40x = @{ # non-LTS
-    "4.0.3" = @{
-        "sha256" = "325b5c806167c13b40b1ffeadfe0248197c00eccc4cf123ec1e28d2d2fd216d9";
+$openssl40x = @{ # non-LTS, May 2027
+    "4.0.4" = @{
+        "sha256" = "88224ea8adb1e1802465e2c9095decc7ab8b44b55b9bcf734745bfc2acfa4cd2";
+        "urltpl" = "https://github.com/openssl/openssl/releases/download/openssl-{0}/openssl-{0}.tar.gz"
+    }
+}
+$openssl41x = @{ # non-LTS, Nov 2027
+    "4.1.1" = @{
+        "sha256" = "cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62";
         "urltpl" = "https://github.com/openssl/openssl/releases/download/openssl-{0}/openssl-{0}.tar.gz"
     }
 }
@@ -122,7 +137,23 @@ $nasm = @{
         "urltpl" = "https://www.nasm.us/pub/nasm/releasebuilds/{0}/win64/nasm-{0}-win64.zip"
     }
 }
-$openssl = $openssl35x
+# Default series ("x.y") when -OpenSslVersion is omitted.  Must be an LTS series.
+$defaultOpenSslSeries = "3.5" # Keep in sync with the ArgumentCompleter's $full array above.
+$allOpenssl = $openssl30x + $openssl35x + $openssl36x + $openssl40x + $openssl41x
+
+function Resolve-OpenSSL-Version([string]$verOrSeries)
+{
+    # If an exact version key was given, use it; otherwise treat as an "x.y"
+    # series prefix and pick the newest full version with that prefix.
+    if ($allOpenssl.ContainsKey($verOrSeries)) { return $verOrSeries }
+    return $allOpenssl.Keys `
+        | Where-Object { $_ -like "$verOrSeries.*" } `
+        | Sort-Object { [System.Version]$_ } `
+        | Select-Object -Last 1
+}
+
+$ver = Resolve-OpenSSL-Version $(if ($PSBoundParameters.ContainsKey('OpenSslVersion')) { $PSBoundParameters['OpenSslVersion'] } else { $defaultOpenSslSeries })
+$openssl = @{ $ver = $allOpenssl[$ver] }
 
 <#
 .Description
@@ -146,7 +177,7 @@ function Download-File
         }
         Invoke-WebRequest $url -OutFile $fname -UseBasicParsing
     }
-    finally 
+    finally
     {
         $global:ProgressPreference = $prevPreference
     }
@@ -408,9 +439,10 @@ $funcs =
             [Parameter(Mandatory=$true)]  [String]$ossl_target,
             [Parameter(Mandatory=$true)]  [String]$tgt_base_suffix,
             [Parameter(Mandatory=$true)]  [String]$ossl_hdrs,
-            [Parameter(Mandatory=$true)]  [String]$staging
+            [Parameter(Mandatory=$true)]  [String]$staging,
+            [Parameter(Mandatory=$true)]  [String]$timestamp
         )
-        $blddir = "$staging\$ossl_target.$pid"
+        $blddir = "$staging\$ossl_target.$timestamp.$pid"
         $oldenv = Get-ChildItem env:
         try
         {
@@ -475,8 +507,11 @@ $funcs =
             Write-Host -ForegroundColor White "${arch}: libssl = $script:LibSsl, no debug info = $script:NoDebugInfo, don't delete build directories = $script:NoDeleteBuildDirectories, use sccache = $script:UseSccache"
             if ($script:UseSccache -And (Test-Path -Path "$staging\bin\cl.exe" -PathType Leaf))
             {
+                # SCCACHE_C_CUSTOM_CACHE_BUSTER
+                # SCCACHE_START_SERVER=1 SCCACHE_NO_DAEMON=1
+                $env:SCCACHE_BASEDIRS="$blddir"
                 $env:SCCACHE_ERROR_LOG="$staging\sccache_err.log"
-                $env:SCCACHE_LOG="debug"
+                $env:RUST_LOG="sccache=trace"
                 if (Test-Path -Path "$staging\sccache" -PathType Container)
                 {
                     $env:SCCACHE_DIR="$staging\sccache"
@@ -659,6 +694,37 @@ function FinalizeHeaders
     }
 }
 
+function Install-SccacheAsCl
+{
+    param(
+        [Parameter(Mandatory=$true)] [string]$Source,
+        [Parameter(Mandatory=$true)] [string]$Dest
+    )
+
+    # Direct overwrite, returns early if successful
+    try { Copy-Item -Force $Source $Dest -ErrorAction Stop; return } catch {}
+
+    # Stop sccache server, retry copying and return early if successful
+    if (Test-Path $Dest)
+    {
+        Write-Host -ForegroundColor Yellow "Stopping sccache server via existing cl.exe ..."
+        try { & $Dest --stop-server 2>&1 | Out-Null } catch {}
+        Start-Sleep -Milliseconds 500
+        try { Copy-Item -Force $Source $Dest -ErrorAction Stop; return } catch {}
+    }
+
+    # Rename dance, locked executables can be renamed, so move old one out of the way, new one in
+    Write-Host -ForegroundColor Yellow "Trying rename dance ..."
+    $ts  = Get-Date -Format "yyyyMMddHHmmss"
+    $tmp = "$Dest-$ts"
+    Copy-Item $Source $tmp -ErrorAction Stop
+    if (Test-Path $Dest)
+    {
+        Move-Item -Force $Dest "$Dest.old-$ts" -ErrorAction Stop # old one out
+    }
+    Move-Item $tmp $Dest -ErrorAction Stop # new one in
+}
+
 if ($script:Help)
 {
     Get-Help $MyInvocation.MyCommand.Path -Detailed
@@ -744,7 +810,7 @@ try
             Write-Host -ForegroundColor White "Using sccache: $ccache"
             $fakebindir = "$staging\bin"
             New-Item -Type Directory $fakebindir -ErrorAction SilentlyContinue | Out-Null
-            Copy-Item -Force "$ccache" "$fakebindir\cl.exe"
+            Install-SccacheAsCl "$ccache" "$fakebindir\cl.exe"
             New-Item -Type Directory "$staging\sccache" -ErrorAction SilentlyContinue | Out-Null
         }
         catch
@@ -755,6 +821,7 @@ try
         }
     }
 
+    $ts = Get-Date -Format "yyyyMMddHHmmss"
     foreach($tgt in $targets.GetEnumerator())
     {
         $arch = $($tgt.Name)
@@ -772,7 +839,7 @@ try
             {
                 $oldenv|%{ Set-Item -Path "Env:$($_.Name)" "$($_.Value)" }
                 Write-Host "Before starting build: ${arch}: $ossl_target, $tgt_base_suffix"
-                Build-And-Place-OpenSSL-Lib $nasm_details $ossl_details $perl $arch $ossl_target $tgt_base_suffix "openssl" $staging
+                Build-And-Place-OpenSSL-Lib $nasm_details $ossl_details $perl $arch $ossl_target $tgt_base_suffix "openssl" $staging $ts
             }
             finally
             {
@@ -786,7 +853,7 @@ try
             Start-Job `
                 -InitializationScript $funcs `
                 -Name "OpenSSL build: $($tgt.Name) ($ossl_target)" `
-                -ScriptBlock {$LibSsl = $using:LibSsl; $NoDebugInfo = $using:NoDebugInfo; $NoDeleteBuildDirectories = $using:NoDeleteBuildDirectories; $UseMasm = $using:UseMasm; $UseSccache = $using:UseSccache; Build-And-Place-OpenSSL-Lib $using:nasm_details $using:ossl_details $using:perl $using:arch $using:ossl_target $using:tgt_base_suffix "openssl" $using:staging}
+                -ScriptBlock {$LibSsl = $using:LibSsl; $NoDebugInfo = $using:NoDebugInfo; $NoDeleteBuildDirectories = $using:NoDeleteBuildDirectories; $UseMasm = $using:UseMasm; $UseSccache = $using:UseSccache; Build-And-Place-OpenSSL-Lib $using:nasm_details $using:ossl_details $using:perl $using:arch $using:ossl_target $using:tgt_base_suffix "openssl" $using:staging $using:ts}
         }
     }
 
